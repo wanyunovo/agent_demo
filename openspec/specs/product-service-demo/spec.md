@@ -1,4 +1,7 @@
-## ADDED Requirements
+## Purpose
+定义商品 demo 的数据库表、商品查询、商品修改、商品上下架接口，以及商品服务的持久层和 DTO 边界。
+
+## Requirements
 
 ### Requirement: 商品表支持 demo 商品操作
 系统 SHALL 使用单张 `product` 表支撑 demo 商品域，并且表结构 SHALL 保持简单，只覆盖商品查询、修改、上架、下架所需字段，不引入额外商品表。

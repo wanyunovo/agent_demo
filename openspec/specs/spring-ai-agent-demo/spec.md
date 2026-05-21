@@ -1,4 +1,7 @@
-## ADDED Requirements
+## Purpose
+定义 Agent 服务的对话接口、流式接口、商品工具调用机制，以及 Agent 与商品服务之间的微服务边界。
+
+## Requirements
 
 ### Requirement: Agent 服务提供对话和流式接口
 Agent 服务 SHALL 提供普通 HTTP 对话接口和 SSE 流式接口，并且这些接口 SHALL 能通过现有 Spring Cloud Gateway 路由访问。
@@ -12,22 +15,22 @@ Agent 服务 SHALL 提供普通 HTTP 对话接口和 SSE 流式接口，并且�
 - **THEN** Agent 服务持续发送模型输出和工具调用进度 SSE 事件，直到处理完成
 
 ### Requirement: Agent 工具封装商品服务 API
-Agent 服务 SHALL 定义 Spring AI 工具，用于查询商品、修改商品、上架商品、下架商品，并且每个工具 SHALL 通过 HTTP 调用商品服务。
+Agent 服务 SHALL 定义商品工具，用于查询商品、修改商品、上架商品、下架商品，并且每个工具 SHALL 通过 OpenFeign HTTP 客户端调用 `service-product` 商品服务。
 
 #### Scenario: 选择商品查询工具
 - **WHEN** 用户要求查找或查看商品
-- **THEN** Agent 调用商品查询工具，并总结返回的商品数据
+- **THEN** Agent 调用商品查询工具，并通过 OpenFeign 调用 `service-product` 后总结返回的商品数据
 
 #### Scenario: 选择商品修改工具
 - **WHEN** 用户要求修改商品字段
-- **THEN** Agent 使用经过校验的结构化参数调用商品修改工具
+- **THEN** Agent 使用经过校验的结构化参数调用商品修改工具，并通过 OpenFeign 调用 `service-product` 的商品修改接口
 
 #### Scenario: 选择上下架工具
 - **WHEN** 用户要求上架或下架商品
-- **THEN** Agent 调用对应的上下架工具，并报告更新后的商品状态
+- **THEN** Agent 调用对应的上下架工具，并通过 OpenFeign 调用 `service-product` 后报告更新后的商品状态
 
 ### Requirement: Agent 模块设计分离 API、编排、工具和客户端
-Agent 服务 SHALL 将 Controller 接口、Agent 编排、Spring AI 工具定义、商品服务 HTTP 客户端、DTO、配置拆分到独立模块或包中。
+Agent 服务 SHALL 将 Controller 接口、Agent 编排、商品工具定义、商品服务 OpenFeign 客户端、DTO、配置拆分到独立模块或包中。
 
 #### Scenario: 工具客户端调用失败
 - **WHEN** 商品服务返回错误或不可用
@@ -45,19 +48,19 @@ Gateway 集成 SHALL 路由 Agent HTTP 和 SSE 接口，并且 SHALL 不缓冲 S
 - **THEN** 前端能够收到 Agent 服务输出的增量 SSE 事件
 
 ### Requirement: Agent 服务适配 SSM 商品服务边界
-Agent 服务 SHALL 继续通过商品 HTTP API 调用商品能力，不直接依赖商品 Mapper 或数据库层。
+Agent 服务 SHALL 继续通过商品 HTTP API 调用商品能力，不直接依赖 `service-product` 的 Mapper、Entity 或数据库层。
 
 #### Scenario: Agent 查询商品
 - **WHEN** Agent 工具需要查询商品
-- **THEN** Agent 通过 ProductServiceClient 调用 `/api/products`，而不是直接调用 ProductMapper
+- **THEN** Agent 通过 OpenFeign 商品客户端调用 `service-product` 的 `/api/products`，而不是直接调用 ProductMapper
 
 #### Scenario: Agent 执行商品写操作
 - **WHEN** Agent 工具需要修改、上架或下架商品
-- **THEN** Agent 通过 ProductServiceClient 调用商品 HTTP API，并保持工具返回结果与重构前兼容
+- **THEN** Agent 通过 OpenFeign 商品客户端调用 `service-product` 商品 HTTP API，并保持工具返回结果与拆分前兼容
 
 ### Requirement: Agent 模块保持独立分层
-Agent 服务 SHALL 保持 api、core、tools、client、config 分层结构，并避免与商品 SSM 内部层产生反向耦合。
+Agent 服务 SHALL 在 `service-agent` 微服务内保持 api、core、tools、client、config、model 分层结构，并避免与 `service-product` 内部 SSM 层产生反向耦合。
 
 #### Scenario: 商品服务内部重构
-- **WHEN** 商品服务从 JDBC Repository 重构为 MyBatis Mapper
-- **THEN** Agent 模块无需引用商品 Mapper 或 Entity，只需要保持 HTTP DTO 兼容
+- **WHEN** `service-product` 内部 Mapper、Entity 或数据库实现发生变化
+- **THEN** `service-agent` 无需引用商品 Mapper 或 Entity，只需要保持商品 HTTP API 和客户端 DTO 兼容

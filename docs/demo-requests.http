@@ -1,11 +1,14 @@
-### Query listed products
-GET http://localhost:8080/api/products?status=ON_SHELF
+@productHost = http://localhost:8081
+@agentHost = http://localhost:8082
 
-### Get product detail
-GET http://localhost:8080/api/products/1
+### Query listed products from service-product
+GET {{productHost}}/api/products?status=ON_SHELF
 
-### Update product
-PUT http://localhost:8080/api/products/1
+### Get product detail from service-product
+GET {{productHost}}/api/products/1
+
+### Update product from service-product
+PUT {{productHost}}/api/products/1
 Content-Type: application/json
 
 {
@@ -15,14 +18,14 @@ Content-Type: application/json
   "stockQuantity": 88
 }
 
-### List product
-POST http://localhost:8080/api/products/2/list
+### List product from service-product
+POST {{productHost}}/api/products/2/list
 
-### Delist product
-POST http://localhost:8080/api/products/1/delist
+### Delist product from service-product
+POST {{productHost}}/api/products/1/delist
 
-### Agent chat query
-POST http://localhost:8080/api/agent/chat
+### Agent chat query from service-agent
+POST {{agentHost}}/api/agent/chat
 Content-Type: application/json
 
 {
@@ -30,8 +33,8 @@ Content-Type: application/json
   "message": "帮我查询上架的商品"
 }
 
-### Agent chat list product
-POST http://localhost:8080/api/agent/chat
+### Agent chat list product from service-agent
+POST {{agentHost}}/api/agent/chat
 Content-Type: application/json
 
 {
@@ -39,8 +42,8 @@ Content-Type: application/json
   "message": "帮我上架商品 P1002"
 }
 
-### Agent SSE chat
-POST http://localhost:8080/api/agent/chat/stream
+### Agent SSE chat from service-agent
+POST {{agentHost}}/api/agent/chat/stream
 Content-Type: application/json
 Accept: text/event-stream
 
