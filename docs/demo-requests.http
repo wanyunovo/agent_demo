@@ -43,6 +43,8 @@ Content-Type: application/json
 }
 
 ### Agent SSE chat from service-agent
+# Apifox 中建议使用“时间线 / 分条展示”查看连续 message 事件。
+# 开启真实模型时，工具调用后的最终回答会以多个 message delta 实时输出，最后由 done 返回完整答案。
 POST {{agentHost}}/api/agent/chat/stream
 Content-Type: application/json
 Accept: text/event-stream

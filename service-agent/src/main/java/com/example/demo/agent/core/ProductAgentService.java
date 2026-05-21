@@ -15,6 +15,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -55,11 +56,32 @@ public class ProductAgentService {
         }
     }
 
+    public void streamChat(AgentChatRequest request, Consumer<AgentStreamEvent> eventConsumer) {
+        conversationService.append(request.conversationId(), "user", request.message());
+        AgentRunResult result = agentProperties.modelEnabled()
+                ? runWithQwenStream(request.message(), eventConsumer)
+                : runRuleBasedDemoStream(request.message(), eventConsumer);
+        conversationService.append(request.conversationId(), "assistant", result.answer());
+    }
+
     private AgentRunResult runWithQwen(String message) {
         List<AgentStreamEvent> events = new ArrayList<>();
         events.add(AgentStreamEvent.message("正在调用千问识别商品操作意图..."));
         QwenAction action = qwenModelClient.classifyProductAction(message);
-        return executeAction(message, action, events, true);
+        return executeAction(message, action, events, true, null);
+    }
+
+    private AgentRunResult runWithQwenStream(String message, Consumer<AgentStreamEvent> eventConsumer) {
+        List<AgentStreamEvent> events = new ArrayList<>();
+        emit(events, eventConsumer, AgentStreamEvent.message("正在调用千问识别商品操作意图..."));
+        QwenAction action = qwenModelClient.classifyProductAction(message);
+        return executeAction(message, action, events, true, eventConsumer);
+    }
+
+    private AgentRunResult runRuleBasedDemoStream(String message, Consumer<AgentStreamEvent> eventConsumer) {
+        AgentRunResult result = runRuleBasedDemo(message);
+        result.events().forEach(eventConsumer);
+        return result;
     }
 
     private AgentRunResult runRuleBasedDemo(String message) {
@@ -135,59 +157,71 @@ public class ProductAgentService {
         return new AgentRunResult(answer, events);
     }
 
-    private AgentRunResult executeAction(String message, QwenAction action, List<AgentStreamEvent> events, boolean summarizeWithModel) {
+    private AgentRunResult executeAction(
+            String message,
+            QwenAction action,
+            List<AgentStreamEvent> events,
+            boolean summarizeWithModel,
+            Consumer<AgentStreamEvent> eventConsumer
+    ) {
         String actionName = action.action() == null ? "unsupported" : action.action();
         Object toolResult;
         switch (actionName) {
             case "query_products" -> {
-                events.add(AgentStreamEvent.toolCall("queryProducts", new QueryArgument(action.keyword(), action.productCode(), action.status())));
+                emit(events, eventConsumer, AgentStreamEvent.toolCall("queryProducts", new QueryArgument(action.keyword(), action.productCode(), action.status())));
                 toolResult = productTools.queryProducts(action.keyword(), action.productCode(), normalizeStatus(action.status()));
             }
             case "get_product" -> {
-                Long id = resolveActionProductId(action, events);
+                Long id = resolveActionProductId(action, events, eventConsumer);
                 if (id == null) {
-                    return missingIdentity(events);
+                    return missingIdentity(events, eventConsumer);
                 }
-                events.add(AgentStreamEvent.toolCall("getProduct", new IdArgument(id)));
+                emit(events, eventConsumer, AgentStreamEvent.toolCall("getProduct", new IdArgument(id)));
                 toolResult = productTools.getProduct(id);
             }
             case "update_product" -> {
-                Long id = resolveActionProductId(action, events);
+                Long id = resolveActionProductId(action, events, eventConsumer);
                 if (id == null) {
-                    return missingIdentity(events);
+                    return missingIdentity(events, eventConsumer);
                 }
                 ProductResponse current = productTools.getProduct(id);
                 BigDecimal price = action.price() == null ? current.price() : action.price();
                 Integer stockQuantity = action.stockQuantity() == null ? current.stockQuantity() : action.stockQuantity();
                 String name = isBlank(action.name()) ? current.name() : action.name();
                 String description = action.description() == null ? current.description() : action.description();
-                events.add(AgentStreamEvent.toolCall("updateProduct", new UpdateArgument(id, name, price, stockQuantity)));
+                emit(events, eventConsumer, AgentStreamEvent.toolCall("updateProduct", new UpdateArgument(id, name, price, stockQuantity)));
                 toolResult = productTools.updateProduct(id, name, description, price, stockQuantity);
             }
             case "list_product" -> {
-                Long id = resolveActionProductId(action, events);
+                Long id = resolveActionProductId(action, events, eventConsumer);
                 if (id == null) {
-                    return missingIdentity(events);
+                    return missingIdentity(events, eventConsumer);
                 }
-                events.add(AgentStreamEvent.toolCall("listProduct", new IdArgument(id)));
+                emit(events, eventConsumer, AgentStreamEvent.toolCall("listProduct", new IdArgument(id)));
                 toolResult = productTools.listProduct(id);
             }
             case "delist_product" -> {
-                Long id = resolveActionProductId(action, events);
+                Long id = resolveActionProductId(action, events, eventConsumer);
                 if (id == null) {
-                    return missingIdentity(events);
+                    return missingIdentity(events, eventConsumer);
                 }
-                events.add(AgentStreamEvent.toolCall("delistProduct", new IdArgument(id)));
+                emit(events, eventConsumer, AgentStreamEvent.toolCall("delistProduct", new IdArgument(id)));
                 toolResult = productTools.delistProduct(id);
             }
             default -> {
                 String answer = "当前 demo 只支持商品查询、修改、上架、下架。";
-                events.add(AgentStreamEvent.done(answer));
+                emit(events, eventConsumer, AgentStreamEvent.done(answer));
                 return new AgentRunResult(answer, events);
             }
         }
-        String answer = summarizeWithModel ? qwenModelClient.summarizeToolResult(message, toolResult) : summarizeToolResult(toolResult);
-        events.add(AgentStreamEvent.done(answer));
+        String answer;
+        if (summarizeWithModel && eventConsumer != null) {
+            answer = qwenModelClient.streamSummarizeToolResult(message, toolResult, delta ->
+                    emit(events, eventConsumer, AgentStreamEvent.message(delta)));
+        } else {
+            answer = summarizeWithModel ? qwenModelClient.summarizeToolResult(message, toolResult) : summarizeToolResult(toolResult);
+        }
+        emit(events, eventConsumer, AgentStreamEvent.done(answer));
         return new AgentRunResult(answer, events);
     }
 
@@ -252,19 +286,23 @@ public class ProductAgentService {
     }
 
     private AgentRunResult missingIdentity(List<AgentStreamEvent> events) {
+        return missingIdentity(events, null);
+    }
+
+    private AgentRunResult missingIdentity(List<AgentStreamEvent> events, Consumer<AgentStreamEvent> eventConsumer) {
         String answer = "写操作需要明确的商品 id 或商品编码，例如：上架商品 P1002。";
-        events.add(AgentStreamEvent.done(answer));
+        emit(events, eventConsumer, AgentStreamEvent.done(answer));
         return new AgentRunResult(answer, events);
     }
 
-    private Long resolveActionProductId(QwenAction action, List<AgentStreamEvent> events) {
+    private Long resolveActionProductId(QwenAction action, List<AgentStreamEvent> events, Consumer<AgentStreamEvent> eventConsumer) {
         if (action.id() != null) {
             return action.id();
         }
         if (isBlank(action.productCode())) {
             return null;
         }
-        events.add(AgentStreamEvent.toolCall("queryProducts", new QueryArgument(null, action.productCode(), null)));
+        emit(events, eventConsumer, AgentStreamEvent.toolCall("queryProducts", new QueryArgument(null, action.productCode(), null)));
         ProductListResponse response = productTools.queryProducts(null, action.productCode(), null);
         if (response.items().isEmpty()) {
             return null;
@@ -285,6 +323,13 @@ public class ProductAgentService {
 
     private boolean isBlank(String value) {
         return value == null || value.isBlank();
+    }
+
+    private void emit(List<AgentStreamEvent> events, Consumer<AgentStreamEvent> eventConsumer, AgentStreamEvent event) {
+        events.add(event);
+        if (eventConsumer != null) {
+            eventConsumer.accept(event);
+        }
     }
 
     private String summarizeToolResult(Object toolResult) {

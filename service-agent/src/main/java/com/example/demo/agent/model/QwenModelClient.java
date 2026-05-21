@@ -2,6 +2,7 @@ package com.example.demo.agent.model;
 
 import com.example.demo.agent.config.QwenProperties;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -10,8 +11,10 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 @Component
 public class QwenModelClient {
@@ -59,20 +62,28 @@ public class QwenModelClient {
     }
 
     public String summarizeToolResult(String userMessage, Object toolResult) {
+        return chat(summaryMessages(userMessage, toolResult));
+    }
+
+    public String streamSummarizeToolResult(String userMessage, Object toolResult, Consumer<String> deltaConsumer) {
+        return streamChat(summaryMessages(userMessage, toolResult), deltaConsumer);
+    }
+
+    private List<ChatMessage> summaryMessages(String userMessage, Object toolResult) {
         String toolJson;
         try {
             toolJson = objectMapper.writeValueAsString(toolResult);
         } catch (JsonProcessingException exception) {
             toolJson = String.valueOf(toolResult);
         }
-        return chat(List.of(
+        return List.of(
                 new ChatMessage("system", "你是商品管理助手。根据工具结果用中文简洁回答用户，不要编造工具结果之外的信息。"),
                 new ChatMessage("user", "用户问题：" + userMessage + "\n工具结果：" + toolJson)
-        ));
+        );
     }
 
     private String chat(List<ChatMessage> messages) {
-        ChatRequest request = new ChatRequest(properties.model(), messages, 0.1);
+        ChatRequest request = new ChatRequest(properties.model(), messages, 0.1, null);
         ChatResponse response = webClient.post()
                 .uri("/chat/completions")
                 .header(HttpHeaders.AUTHORIZATION, "Bearer " + properties.apiKey())
@@ -85,6 +96,65 @@ public class QwenModelClient {
             throw new IllegalStateException("千问没有返回有效结果");
         }
         return response.choices().get(0).message().content();
+    }
+
+    private String streamChat(List<ChatMessage> messages, Consumer<String> deltaConsumer) {
+        ChatRequest request = new ChatRequest(properties.model(), messages, 0.1, true);
+        StringBuilder answer = new StringBuilder();
+        webClient.post()
+                .uri("/chat/completions")
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + properties.apiKey())
+                .contentType(MediaType.APPLICATION_JSON)
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .bodyValue(request)
+                .retrieve()
+                .bodyToFlux(String.class)
+                .doOnNext(chunk -> {
+                    for (String delta : extractDeltaContents(chunk)) {
+                        answer.append(delta);
+                        deltaConsumer.accept(delta);
+                    }
+                })
+                .blockLast();
+        if (answer.isEmpty()) {
+            throw new IllegalStateException("千问流式响应没有返回有效文本");
+        }
+        return answer.toString();
+    }
+
+    List<String> extractDeltaContents(String chunk) {
+        List<String> deltas = new ArrayList<>();
+        for (String line : chunk.split("\\R")) {
+            String data = line.trim();
+            if (data.isEmpty()) {
+                continue;
+            }
+            if (data.startsWith("data:")) {
+                data = data.substring("data:".length()).trim();
+            }
+            if (data.isEmpty() || "[DONE]".equals(data)) {
+                continue;
+            }
+            try {
+                JsonNode root = objectMapper.readTree(data);
+                JsonNode error = root.path("error");
+                if (!error.isMissingNode() && !error.isNull()) {
+                    String message = error.path("message").asText("千问流式响应返回错误");
+                    throw new IllegalStateException(message);
+                }
+                JsonNode choices = root.path("choices");
+                if (!choices.isArray() || choices.isEmpty()) {
+                    continue;
+                }
+                JsonNode content = choices.get(0).path("delta").path("content");
+                if (content.isTextual() && !content.asText().isEmpty()) {
+                    deltas.add(content.asText());
+                }
+            } catch (JsonProcessingException exception) {
+                throw new IllegalStateException("千问流式响应不是合法 JSON: " + data, exception);
+            }
+        }
+        return deltas;
     }
 
     private String extractJson(String content) throws JsonProcessingException {
@@ -101,7 +171,8 @@ public class QwenModelClient {
         return objectMapper.writeValueAsString(jsonNode);
     }
 
-    private record ChatRequest(String model, List<ChatMessage> messages, double temperature) {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private record ChatRequest(String model, List<ChatMessage> messages, double temperature, Boolean stream) {
     }
 
     private record ChatMessage(String role, String content) {

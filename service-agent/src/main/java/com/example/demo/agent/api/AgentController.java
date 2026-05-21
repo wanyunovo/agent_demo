@@ -16,6 +16,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.UUID;
 
 @RestController
@@ -47,23 +48,30 @@ public class AgentController {
 
     private void emitEvents(AgentChatRequest request, SseEmitter emitter) {
         try {
-            AgentRunResult result = productAgentService.chat(request);
-            for (AgentStreamEvent event : result.events()) {
-                emitter.send(SseEmitter.event()
-                        .name(event.event())
-                        .data(objectMapper.writeValueAsString(event.data())));
-            }
+            productAgentService.streamChat(request, event -> sendEventUnchecked(emitter, event));
             emitter.complete();
         } catch (Exception exception) {
             try {
                 AgentStreamEvent error = AgentStreamEvent.error("Agent 流式响应失败：" + exception.getMessage());
-                emitter.send(SseEmitter.event()
-                        .name(error.event())
-                        .data(objectMapper.writeValueAsString(error.data())));
+                sendEvent(emitter, error);
             } catch (IOException ignored) {
                 // The client may already be gone.
             }
-            emitter.completeWithError(exception);
+            emitter.complete();
+        }
+    }
+
+    private void sendEvent(SseEmitter emitter, AgentStreamEvent event) throws IOException {
+        emitter.send(SseEmitter.event()
+                .name(event.event())
+                .data(objectMapper.writeValueAsString(event.data())));
+    }
+
+    private void sendEventUnchecked(SseEmitter emitter, AgentStreamEvent event) {
+        try {
+            sendEvent(emitter, event);
+        } catch (IOException exception) {
+            throw new UncheckedIOException(exception);
         }
     }
 

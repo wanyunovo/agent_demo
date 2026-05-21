@@ -297,7 +297,12 @@ SSE 事件类型：
 | done | `{ "answer": "..." }` | 最终答案 |
 | error | `{ "message": "..." }` | 错误信息 |
 
-当前 SSE 是步骤级事件流，不是模型 token 级流式。
+当前 SSE 是“步骤事件 + 模型文本增量”的混合流：
+
+- 意图识别、工具调用阶段会继续发送步骤级 `message` 和 `tool_call` 事件。
+- 工具调用完成后，Agent 使用千问 OpenAI 兼容流式接口生成最终回答，并把 `delta.content` 实时转发为连续的 `message` 事件。
+- 千问流式结束后，Agent 发送 `done` 事件，`answer` 字段包含拼接后的完整最终答案。
+- 如果 `demo.agent.model-enabled=false`，流式接口仍可用，但只返回规则兜底的步骤事件和最终 `done`，不模拟逐字输出。
 
 ## 10. Agent 业务设计
 
@@ -324,9 +329,12 @@ sequenceDiagram
     P-->>F: 商品结果
     F-->>T: ProductResponse/ProductListResponse
     T-->>Core: 工具结果
-    Core->>Q: summarizeToolResult(message, toolResult)
-    Q-->>Core: 中文答案
-    Core-->>A: AgentRunResult
+    Core->>Q: streamSummarizeToolResult(message, toolResult)
+    loop 模型流式输出
+        Q-->>Core: delta.content
+        Core-->>A: SSE message delta
+    end
+    Core-->>A: SSE done(answer)
 ```
 
 支持的 `QwenAction.action`：
@@ -342,7 +350,99 @@ sequenceDiagram
 
 写操作要求能解析到商品 `id` 或 `productCode`。如果只有 `productCode`，Agent 会先查询商品拿到 id，再执行写操作。
 
-## 11. Nacos 和 OpenFeign
+## 11. 工具调用规范
+
+本项目的工具调用是项目内部约定的简化版 function calling，不是 Spring AI 原生工具注册，也不是 MCP 工具协议。
+
+### 11.1 工具暴露方式
+
+工具只暴露在 `service-agent` 进程内部：
+
+```text
+ProductAgentService
+-> ProductTools
+-> ProductServiceClient(OpenFeign)
+-> service-product HTTP API
+```
+
+`ProductTools` 使用 `@Component` 注册为 Spring Bean，作为 Agent 编排层可调用的本地工具集合。它不直接暴露 HTTP 接口，也不直接访问数据库或商品 Mapper。
+
+真正对外暴露的是两个 Agent 接口：
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /api/agent/chat` | 普通对话入口，返回完整答案 |
+| `POST /api/agent/chat/stream` | SSE 对话入口，返回步骤事件和模型文本增量 |
+
+商品能力对 Agent 的暴露链路如下：
+
+| 工具方法 | 入参来源 | 下游调用 |
+| --- | --- | --- |
+| `queryProducts(keyword, productCode, status)` | `QwenAction` 或规则解析结果 | `GET /api/products` |
+| `getProduct(id)` | `QwenAction.id` 或通过商品编码反查得到的 id | `GET /api/products/{id}` |
+| `updateProduct(id, name, description, price, stockQuantity)` | `QwenAction` + 当前商品兜底值 | `PUT /api/products/{id}` |
+| `listProduct(id)` | `QwenAction.id` 或通过商品编码反查得到的 id | `POST /api/products/{id}/list` |
+| `delistProduct(id)` | `QwenAction.id` 或通过商品编码反查得到的 id | `POST /api/products/{id}/delist` |
+
+### 11.2 工具选择规范
+
+模型模式下，`QwenModelClient.classifyProductAction()` 要求千问只输出可解析 JSON，并映射为 `QwenAction`：
+
+```json
+{
+  "action": "query_products",
+  "id": null,
+  "productCode": null,
+  "keyword": null,
+  "status": "ON_SHELF",
+  "name": null,
+  "description": null,
+  "price": null,
+  "stockQuantity": null
+}
+```
+
+`ProductAgentService` 根据 `QwenAction.action` 使用 Java `switch` 选择工具：
+
+| action | 工具调用规则 |
+| --- | --- |
+| `query_products` | 调用 `queryProducts`，可携带 `keyword`、`productCode`、`status` |
+| `get_product` | 需要 `id`；如果只有 `productCode`，先调用 `queryProducts` 反查 id |
+| `update_product` | 需要 `id` 或 `productCode`；缺失字段使用当前商品值兜底 |
+| `list_product` | 需要 `id` 或 `productCode` |
+| `delist_product` | 需要 `id` 或 `productCode` |
+| `unsupported` | 不调用工具，返回 demo 范围提示 |
+
+写操作必须能定位到明确商品。无法解析 `id` 或 `productCode` 时，Agent 返回“写操作需要明确的商品 id 或商品编码”，不会执行修改、上架或下架。
+
+### 11.3 工具入参与返回规范
+
+工具入参在 Agent 内部使用强类型 Java 参数或内部记录类表达，例如：
+
+```text
+QueryArgument(keyword, productCode, status)
+IdArgument(id)
+UpdateArgument(id, name, price, stockQuantity)
+```
+
+工具返回值来自 `service-product` 的 HTTP 响应 DTO：
+
+| 返回类型 | 说明 |
+| --- | --- |
+| `ProductListResponse` | 商品列表、分页和总数 |
+| `ProductResponse` | 单个商品详情或写操作后的最新商品 |
+
+工具返回后，Agent 不直接把原始 JSON 暴露给用户，而是交给千问总结；流式接口会把总结阶段的模型 `delta.content` 转发为连续 `message` 事件，并在最后用 `done.answer` 返回完整答案。
+
+### 11.4 工具边界约束
+
+- Agent 工具只能通过 `ProductServiceClient` 调用 `service-product` 的 HTTP API。
+- Agent 不允许直接注入或调用 `ProductMapper`。
+- Agent 不允许直接连接商品数据库。
+- 工具不是独立微服务，也没有单独的 `/tools/**` HTTP 暴露路径。
+- 当前没有标准工具注册中心、工具 schema 自动发现、权限确认、MCP 或多工具动态规划。
+
+## 12. Nacos 和 OpenFeign
 
 两个服务都配置 Nacos Discovery：
 
@@ -362,7 +462,7 @@ public interface ProductServiceClient {
 
 当 `demo.product-service.url` 为空时，Feign 使用服务名 `service-product` 走服务发现。当它被设置为 `http://localhost:8081` 时，可绕过 Nacos 做本地直连验证。
 
-## 12. Gateway 设计
+## 13. Gateway 设计
 
 当前没有新增 Gateway 模块。后续接入 Spring Cloud Gateway 时建议路由：
 
@@ -383,7 +483,7 @@ spring:
 
 SSE 路由必须避免缓冲 `text/event-stream`。
 
-## 13. 本地运行
+## 14. 本地运行
 
 准备：
 
@@ -415,7 +515,7 @@ POST http://localhost:8082/api/agent/chat/stream
 
 完整请求见 `docs/demo-requests.http`。
 
-## 14. 当前限制
+## 15. 当前限制
 
 | 类型 | 当前情况 |
 | --- | --- |
@@ -426,11 +526,11 @@ POST http://localhost:8082/api/agent/chat/stream
 | 规划能力 | 未实现多步规划、任务拆解、反思或复杂工作流 |
 | 工具体系 | 未实现标准工具注册、多工具动态编排或 MCP 集成 |
 | RAG | 未接入知识库、向量检索或外部文档增强 |
-| SSE | 步骤级事件流，不是 token 级真流式 |
+| SSE | 已支持步骤事件 + 千问模型文本增量流；本地规则兜底模式不模拟逐字输出 |
 | 安全控制 | 没有鉴权、审计、权限确认或写操作二次确认 |
 | DTO 复用 | Agent 内维护商品客户端 DTO，暂未抽公共 API 模块 |
 
-## 15. 结论
+## 16. 结论
 
 当前项目已经从单体 demo 演进为标准微服务 demo：
 
