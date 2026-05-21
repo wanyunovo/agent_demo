@@ -1,0 +1,50 @@
+### Query listed products
+GET http://localhost:8080/api/products?status=ON_SHELF
+
+### Get product detail
+GET http://localhost:8080/api/products/1
+
+### Update product
+PUT http://localhost:8080/api/products/1
+Content-Type: application/json
+
+{
+  "name": "演示手机",
+  "description": "更新后的商品描述",
+  "price": 2199.00,
+  "stockQuantity": 88
+}
+
+### List product
+POST http://localhost:8080/api/products/2/list
+
+### Delist product
+POST http://localhost:8080/api/products/1/delist
+
+### Agent chat query
+POST http://localhost:8080/api/agent/chat
+Content-Type: application/json
+
+{
+  "conversationId": "demo-001",
+  "message": "帮我查询上架的商品"
+}
+
+### Agent chat list product
+POST http://localhost:8080/api/agent/chat
+Content-Type: application/json
+
+{
+  "conversationId": "demo-001",
+  "message": "帮我上架商品 P1002"
+}
+
+### Agent SSE chat
+POST http://localhost:8080/api/agent/chat/stream
+Content-Type: application/json
+Accept: text/event-stream
+
+{
+  "conversationId": "demo-001",
+  "message": "帮我查询上架的商品"
+}
